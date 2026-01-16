@@ -1,0 +1,1324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>VoxelCraft MVP (Single File)</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0a0f16; }
+    canvas { display:block; width:100vw; height:100vh; }
+    #hud {
+      position:fixed; left:0; top:0; right:0; pointer-events:none;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      color: rgba(220,245,245,0.92);
+      text-shadow: 0 1px 0 rgba(0,0,0,0.6);
+      font-size: 13px;
+      user-select:none;
+    }
+    #topLeft {
+      position:absolute; left:12px; top:10px;
+      background: rgba(0,0,0,0.25);
+      padding: 8px 10px; border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 8px;
+      max-width: 42vw;
+    }
+    #topRight {
+      position:absolute; right:12px; top:10px;
+      background: rgba(0,0,0,0.25);
+      padding: 8px 10px; border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 8px;
+      text-align:right;
+    }
+    #crosshair {
+      position:fixed; left:50%; top:50%;
+      width:16px; height:16px;
+      transform: translate(-50%,-50%);
+      pointer-events:none;
+    }
+    #crosshair:before, #crosshair:after {
+      content:""; position:absolute; left:50%; top:50%;
+      background: rgba(220,245,245,0.8);
+      transform: translate(-50%,-50%);
+    }
+    #crosshair:before { width: 2px; height: 16px; }
+    #crosshair:after  { width: 16px; height: 2px; }
+
+    #hotbar {
+      position:fixed; left:50%; bottom:16px; transform:translateX(-50%);
+      display:flex; gap:8px;
+      pointer-events:none;
+    }
+    .slot {
+      width:44px; height:44px; border-radius:10px;
+      border:1px solid rgba(255,255,255,0.14);
+      background: rgba(0,0,0,0.25);
+      display:flex; align-items:center; justify-content:center;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.25);
+    }
+    .slot .mini {
+      width:26px; height:26px; border-radius:6px;
+      border:1px solid rgba(0,0,0,0.25);
+    }
+    .slot.sel {
+      border-color: rgba(180,240,230,0.75);
+      box-shadow: 0 0 0 2px rgba(120,220,200,0.25), 0 10px 22px rgba(0,0,0,0.35);
+    }
+
+    #hint {
+      position:fixed; left:50%; top:18%;
+      transform: translateX(-50%);
+      background: rgba(0,0,0,0.35);
+      border: 1px solid rgba(255,255,255,0.10);
+      border-radius: 12px;
+      padding: 10px 14px;
+      pointer-events:none;
+      opacity:0;
+      transition: opacity 140ms ease;
+      max-width: 72vw;
+      text-align:center;
+    }
+    #hint.show { opacity:1; }
+    #hint b { color: rgba(220,255,245,0.95); font-weight:650; }
+    #hint small { display:block; margin-top:6px; opacity:0.85; }
+
+    /* Prevent text selection on double click */
+    * { -webkit-tap-highlight-color: transparent; }
+  </style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+
+  <div id="hud">
+    <div id="topLeft"></div>
+    <div id="topRight"></div>
+  </div>
+  <div id="crosshair"></div>
+  <div id="hotbar"></div>
+  <div id="hint"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================
+  // Math Module
+  // =========================================================
+  const Math3 = (() => {
+    const TAU = Math.PI * 2;
+
+    function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function smoothstep(a, b, t) {
+      t = clamp((t - a) / (b - a), 0, 1);
+      return t * t * (3 - 2 * t);
+    }
+
+    // Minimal vector helpers (avoid allocations in hot paths)
+    function vec3(x=0, y=0, z=0) { return { x, y, z }; }
+    function v3set(o, x, y, z){ o.x=x; o.y=y; o.z=z; return o; }
+    function v3add(o, a, b){ o.x=a.x+b.x; o.y=a.y+b.y; o.z=a.z+b.z; return o; }
+    function v3sub(o, a, b){ o.x=a.x-b.x; o.y=a.y-b.y; o.z=a.z-b.z; return o; }
+    function v3scale(o, a, s){ o.x=a.x*s; o.y=a.y*s; o.z=a.z*s; return o; }
+    function v3dot(a,b){ return a.x*b.x + a.y*b.y + a.z*b.z; }
+    function v3len(a){ return Math.hypot(a.x,a.y,a.z); }
+    function v3norm(o, a){
+      const l = Math.hypot(a.x,a.y,a.z) || 1;
+      o.x=a.x/l; o.y=a.y/l; o.z=a.z/l; return o;
+    }
+    function v3cross(o, a, b){
+      const ax=a.x, ay=a.y, az=a.z;
+      const bx=b.x, by=b.y, bz=b.z;
+      o.x = ay*bz - az*by;
+      o.y = az*bx - ax*bz;
+      o.z = ax*by - ay*bx;
+      return o;
+    }
+
+    // Mat4 (column-major) for WebGL
+    function m4() { return new Float32Array(16); }
+    function m4identity(m){
+      m[0]=1;m[1]=0;m[2]=0;m[3]=0;
+      m[4]=0;m[5]=1;m[6]=0;m[7]=0;
+      m[8]=0;m[9]=0;m[10]=1;m[11]=0;
+      m[12]=0;m[13]=0;m[14]=0;m[15]=1;
+      return m;
+    }
+    function m4mul(out, a, b){
+      const a00=a[0],a01=a[1],a02=a[2],a03=a[3];
+      const a10=a[4],a11=a[5],a12=a[6],a13=a[7];
+      const a20=a[8],a21=a[9],a22=a[10],a23=a[11];
+      const a30=a[12],a31=a[13],a32=a[14],a33=a[15];
+
+      const b00=b[0],b01=b[1],b02=b[2],b03=b[3];
+      const b10=b[4],b11=b[5],b12=b[6],b13=b[7];
+      const b20=b[8],b21=b[9],b22=b[10],b23=b[11];
+      const b30=b[12],b31=b[13],b32=b[14],b33=b[15];
+
+      out[0]=a00*b00 + a10*b01 + a20*b02 + a30*b03;
+      out[1]=a01*b00 + a11*b01 + a21*b02 + a31*b03;
+      out[2]=a02*b00 + a12*b01 + a22*b02 + a32*b03;
+      out[3]=a03*b00 + a13*b01 + a23*b02 + a33*b03;
+
+      out[4]=a00*b10 + a10*b11 + a20*b12 + a30*b13;
+      out[5]=a01*b10 + a11*b11 + a21*b12 + a31*b13;
+      out[6]=a02*b10 + a12*b11 + a22*b12 + a32*b13;
+      out[7]=a03*b10 + a13*b11 + a23*b12 + a33*b13;
+
+      out[8]=a00*b20 + a10*b21 + a20*b22 + a30*b23;
+      out[9]=a01*b20 + a11*b21 + a21*b22 + a31*b23;
+      out[10]=a02*b20 + a12*b21 + a22*b22 + a32*b23;
+      out[11]=a03*b20 + a13*b21 + a23*b22 + a33*b23;
+
+      out[12]=a00*b30 + a10*b31 + a20*b32 + a30*b33;
+      out[13]=a01*b30 + a11*b31 + a21*b32 + a31*b33;
+      out[14]=a02*b30 + a12*b31 + a22*b32 + a32*b33;
+      out[15]=a03*b30 + a13*b31 + a23*b32 + a33*b33;
+      return out;
+    }
+    function m4perspective(out, fovy, aspect, near, far){
+      const f = 1.0 / Math.tan(fovy / 2);
+      out[0]=f/aspect; out[1]=0; out[2]=0; out[3]=0;
+      out[4]=0; out[5]=f; out[6]=0; out[7]=0;
+      out[8]=0; out[9]=0; out[11]=-1;
+      out[12]=0; out[13]=0; out[15]=0;
+
+      if (far != null && far !== Infinity) {
+        const nf = 1/(near - far);
+        out[10]=(far + near)*nf;
+        out[14]=(2*far*near)*nf;
+      } else {
+        out[10]=-1;
+        out[14]=-2*near;
+      }
+      return out;
+    }
+    // lookAt: right-handed, camera looks toward center, +Y up
+    function m4lookAt(out, eye, center, up){
+      const fx = center.x - eye.x;
+      const fy = center.y - eye.y;
+      const fz = center.z - eye.z;
+      const fLen = Math.hypot(fx,fy,fz) || 1;
+      const f0 = fx / fLen, f1 = fy / fLen, f2 = fz / fLen;
+
+      // s = f x up
+      const sx = f1*up.z - f2*up.y;
+      const sy = f2*up.x - f0*up.z;
+      const sz = f0*up.y - f1*up.x;
+      const sLen = Math.hypot(sx,sy,sz) || 1;
+      const s0 = sx/sLen, s1 = sy/sLen, s2 = sz/sLen;
+
+      // u = s x f
+      const ux = s1*f2 - s2*f1;
+      const uy = s2*f0 - s0*f2;
+      const uz = s0*f1 - s1*f0;
+
+      out[0]=s0; out[1]=ux; out[2]=-f0; out[3]=0;
+      out[4]=s1; out[5]=uy; out[6]=-f1; out[7]=0;
+      out[8]=s2; out[9]=uz; out[10]=-f2; out[11]=0;
+      out[12]=-(s0*eye.x + s1*eye.y + s2*eye.z);
+      out[13]=-(ux*eye.x + uy*eye.y + uz*eye.z);
+      out[14]=(f0*eye.x + f1*eye.y + f2*eye.z);
+      out[15]=1;
+      return out;
+    }
+
+    function hash2i(x, z, seed){
+      // deterministic integer hash -> [0,1)
+      let n = (x * 374761393 + z * 668265263 + seed * 362437) | 0;
+      n = (n ^ (n >>> 13)) | 0;
+      n = (n * 1274126177) | 0;
+      return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+    }
+
+    return {
+      TAU, clamp, lerp, smoothstep,
+      vec3, v3set, v3add, v3sub, v3scale, v3dot, v3len, v3norm, v3cross,
+      m4, m4identity, m4mul, m4perspective, m4lookAt,
+      hash2i
+    };
+  })();
+
+// =========================================================
+// AudioSfx Module (Web Audio, no external files)
+// =========================================================
+const AudioSfx = (() => {
+  let ctx = null, master = null, unlocked = false;
+
+  function ensure() {
+    if (ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = 0.18; // overall volume
+    master.connect(ctx.destination);
+  }
+
+  async function unlock() {
+    ensure();
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch {}
+    }
+    unlocked = true;
+  }
+
+  function click(freq, dur, type, gain) {
+    if (!ctx || !unlocked) return;
+    const t = ctx.currentTime;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type || 'triangle';
+    o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(gain, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(master);
+    o.start(t);
+    o.stop(t + dur + 0.03);
+  }
+
+  function noiseBurst(dur, gain, freq) {
+    if (!ctx || !unlocked) return;
+    const t = ctx.currentTime;
+    const n = Math.max(32, Math.floor(ctx.sampleRate * dur));
+    const buf = ctx.createBuffer(1, n, ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) {
+      const k = 1 - i / n;
+      ch[i] = (Math.random() * 2 - 1) * Math.pow(k, 1.6);
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(freq, t);
+    bp.Q.value = 1.6;
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+    src.connect(bp); bp.connect(g); g.connect(master);
+    src.start(t);
+    src.stop(t + dur + 0.03);
+  }
+
+  function breakBlock() {
+    noiseBurst(0.10, 0.35, 900);
+    click(140, 0.08, 'sine', 0.12);
+  }
+
+  function placeBlock() {
+    click(520, 0.06, 'square', 0.22);
+  }
+
+  function step() {
+    click(220 + Math.random() * 30, 0.035, 'triangle', 0.06);
+  }
+
+  function jump() {
+    if (!ctx || !unlocked) return;
+    const t = ctx.currentTime;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = 'sawtooth';
+    o.frequency.setValueAtTime(220, t);
+    o.frequency.exponentialRampToValueAtTime(420, t + 0.08);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.12, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+    o.connect(g); g.connect(master);
+    o.start(t);
+    o.stop(t + 0.2);
+  }
+
+  function setVolume(v) {
+    ensure();
+    master.gain.value = Math.max(0, Math.min(1, v));
+  }
+
+  return { unlock, setVolume, breakBlock, placeBlock, step, jump };
+})();
+
+
+
+  // =========================================================
+  // Input Module
+  // =========================================================
+  const Input = (() => {
+    const keys = new Map();
+    const mouse = { dx:0, dy:0, wheel:0, lmb:false, rmb:false, locked:false };
+
+    function key(code){ return !!keys.get(code); }
+
+    function resetDeltas(){
+      mouse.dx = 0; mouse.dy = 0; mouse.wheel = 0;
+    }
+
+    function setup(canvas, onLockChange){
+      window.addEventListener('keydown', (e) => {
+        keys.set(e.code, true);
+        // prevent scrolling by space on some browsers when not locked
+        if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+      }, { passive:false });
+
+      window.addEventListener('keyup', (e) => keys.set(e.code, false));
+
+      canvas.addEventListener('click', async () => {
+        // 解锁 WebAudio（需要用户手势）
+        AudioSfx.unlock();
+         try { canvas.requestPointerLock(); } catch {}
+      });
+
+      document.addEventListener('pointerlockchange', () => {
+        mouse.locked = (document.pointerLockElement === canvas);
+        if (onLockChange) onLockChange(mouse.locked);
+      });
+
+      document.addEventListener('mousemove', (e) => {
+        if (!mouse.locked) return;
+        mouse.dx += e.movementX || 0;
+        mouse.dy += e.movementY || 0;
+      });
+
+      canvas.addEventListener('mousedown', (e) => {
+        if (e.button === 0) mouse.lmb = true;
+        if (e.button === 2) mouse.rmb = true;
+      });
+      canvas.addEventListener('mouseup', (e) => {
+        if (e.button === 0) mouse.lmb = false;
+        if (e.button === 2) mouse.rmb = false;
+      });
+      canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+      canvas.addEventListener('wheel', (e) => {
+        mouse.wheel += (e.deltaY || 0);
+      }, { passive:true });
+    }
+
+    function axis2D(){
+      const forward = (key('KeyW') ? 1 : 0) - (key('KeyS') ? 1 : 0);
+      const right   = (key('KeyA') ? 1 : 0) - (key('KeyD') ? 1 : 0);   
+      return { forward, right };
+    }
+
+    return { key, keys, mouse, setup, axis2D, resetDeltas };
+  })();
+
+  // =========================================================
+  // World Module (32x16x32 voxels)
+  // =========================================================
+  const World = (() => {
+    const W = 64, H = 24, D = 64;
+    const AIR=0, GRASS=1, DIRT=2, STONE=3, WOOD=4;
+
+    // x + W*(z + D*y) => contiguous x
+    const data = new Uint8Array(W * H * D);
+
+    function idx(x,y,z){ return x + W * (z + D * y); }
+    function inBounds(x,y,z){ return x>=0 && x<W && y>=0 && y<H && z>=0 && z<D; }
+    function get(x,y,z){
+      if (!inBounds(x,y,z)) return AIR;
+      return data[idx(x,y,z)];
+    }
+    function set(x,y,z,v){
+      if (!inBounds(x,y,z)) return false;
+      data[idx(x,y,z)] = v;
+      return true;
+    }
+    function isSolid(x,y,z){ return get(x,y,z) !== AIR; }
+
+    function clear(){
+      data.fill(0);
+    }
+
+    // simple value noise heightmap (no external libs)
+    function valueNoise2D(x, z, seed){
+      const x0 = Math.floor(x), z0 = Math.floor(z);
+      const x1 = x0 + 1, z1 = z0 + 1;
+      const sx = x - x0, sz = z - z0;
+
+      const n00 = Math3.hash2i(x0, z0, seed);
+      const n10 = Math3.hash2i(x1, z0, seed);
+      const n01 = Math3.hash2i(x0, z1, seed);
+      const n11 = Math3.hash2i(x1, z1, seed);
+
+      const u = Math3.smoothstep(0, 1, sx);
+      const v = Math3.smoothstep(0, 1, sz);
+
+      const ix0 = n00 + (n10 - n00) * u;
+      const ix1 = n01 + (n11 - n01) * u;
+      return ix0 + (ix1 - ix0) * v;
+    }
+
+    function fbm(x, z, seed){
+      let amp = 1, freq = 0.08, sum = 0, norm = 0;
+      for (let i=0;i<4;i++){
+        sum += valueNoise2D(x*freq, z*freq, seed + i*97) * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.0;
+      }
+      return sum / norm;
+    }
+
+    let worldSeed = 1337;
+
+    function generate(seed){
+      worldSeed = seed|0;
+      clear();
+      for (let x=0; x<W; x++){
+        for (let z=0; z<D; z++){
+          const n = fbm(x, z, worldSeed);
+          const hRaw = Math.floor(6 + n * 14); // roughly 6..20
+          const h = Math3.clamp(hRaw, 2, H - 3);
+          for (let y=0; y<H; y++){
+            if (y > h) { set(x,y,z,AIR); continue; }
+            if (y === h) set(x,y,z,GRASS);
+            else if (y >= h-2) set(x,y,z,DIRT);
+            else set(x,y,z,STONE);
+          }
+        }
+      }
+
+      // add a few "trees" (WOOD columns) on grass
+      const treeCount = 14;
+      for (let i=0;i<treeCount;i++){
+        const tx = (Math3.hash2i(i*13, i*29, worldSeed) * (W-6) + 3) | 0;
+        const tz = (Math3.hash2i(i*19, i*31, worldSeed+77) * (D-6) + 3) | 0;
+        // find top
+        let topY = -1;
+        for (let y=H-1; y>=0; y--){
+          if (get(tx,y,tz) !== AIR) { topY = y; break; }
+        }
+        if (topY < 0 || get(tx, topY, tz) !== GRASS) continue;
+
+        const trunkH = 3 + ((Math3.hash2i(tx, tz, worldSeed+999) * 3) | 0); // 3..5
+        for (let y=topY+1; y<=Math.min(H-2, topY+trunkH); y++){
+          set(tx,y,tz,WOOD);
+        }
+      }
+    }
+
+    return {
+      W,H,D, AIR,GRASS,DIRT,STONE,WOOD,
+      get,set,isSolid,inBounds,idx,
+      generate,
+      get seed(){ return worldSeed; }
+    };
+  })();
+
+  // =========================================================
+  // Physics Module (player AABB vs blocks)
+  // =========================================================
+  const Physics = (() => {
+    // Player dimensions in block units
+    const halfW = 0.30;
+    const halfD = 0.30;
+    const height = 1.70;
+    const eyeH = 1.62;
+
+    function aabbIntersectsSolid(minX, minY, minZ, maxX, maxY, maxZ){
+      // sample overlapping blocks
+      const x0 = Math.floor(minX), x1 = Math.floor(maxX);
+      const y0 = Math.floor(minY), y1 = Math.floor(maxY);
+      const z0 = Math.floor(minZ), z1 = Math.floor(maxZ);
+      for (let y=y0; y<=y1; y++){
+        for (let z=z0; z<=z1; z++){
+          for (let x=x0; x<=x1; x++){
+            if (World.isSolid(x,y,z)) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function resolveAxis(pos, vel, dt, axis){
+      // Move along one axis and push out if intersecting
+      if (axis === 'x') pos.x += vel.x * dt;
+      if (axis === 'y') pos.y += vel.y * dt;
+      if (axis === 'z') pos.z += vel.z * dt;
+
+      let minX = pos.x - halfW, maxX = pos.x + halfW;
+      let minY = pos.y,          maxY = pos.y + height;
+      let minZ = pos.z - halfD, maxZ = pos.z + halfD;
+
+      if (!aabbIntersectsSolid(minX, minY, minZ, maxX, maxY, maxZ)) return { hit:false };
+
+      // Compute correction by stepping to nearest block boundary on that axis
+      if (axis === 'x') {
+        if (vel.x > 0) {
+          const xBlock = Math.floor(maxX);
+          pos.x = xBlock - halfW - 1e-4;
+        } else if (vel.x < 0) {
+          const xBlock = Math.floor(minX);
+          pos.x = (xBlock + 1) + halfW + 1e-4;
+        }
+        vel.x = 0;
+      } else if (axis === 'y') {
+        if (vel.y > 0) {
+          const yBlock = Math.floor(maxY);
+          pos.y = yBlock - height - 1e-4;
+        } else if (vel.y < 0) {
+          const yBlock = Math.floor(minY);
+          pos.y = (yBlock + 1) + 1e-4;
+        }
+        vel.y = 0;
+      } else if (axis === 'z') {
+        if (vel.z > 0) {
+          const zBlock = Math.floor(maxZ);
+          pos.z = zBlock - halfD - 1e-4;
+        } else if (vel.z < 0) {
+          const zBlock = Math.floor(minZ);
+          pos.z = (zBlock + 1) + halfD + 1e-4;
+        }
+        vel.z = 0;
+      }
+      return { hit:true };
+    }
+
+    function moveAndCollide(player, dt){
+      // Apply gravity
+      player.vel.y -= player.gravity * dt;
+
+      // Resolve X/Y/Z separately (classic voxel collision)
+      resolveAxis(player.pos, player.vel, dt, 'x');
+      const yRes = resolveAxis(player.pos, player.vel, dt, 'y');
+      resolveAxis(player.pos, player.vel, dt, 'z');
+
+      // Ground check: if we hit while moving downward, we are grounded
+      if (yRes.hit && player.vel.y === 0) {
+        // determine if grounded by checking slight below feet
+        const below = player.pos.y - 0.02;
+        const minX = player.pos.x - halfW, maxX = player.pos.x + halfW;
+        const minZ = player.pos.z - halfD, maxZ = player.pos.z + halfD;
+        const x0 = Math.floor(minX), x1 = Math.floor(maxX);
+        const z0 = Math.floor(minZ), z1 = Math.floor(maxZ);
+        const y = Math.floor(below);
+        let grounded = false;
+        for (let z=z0; z<=z1; z++){
+          for (let x=x0; x<=x1; x++){
+            if (World.isSolid(x,y,z)) { grounded = true; break; }
+          }
+          if (grounded) break;
+        }
+        player.grounded = grounded;
+      } else {
+        player.grounded = false;
+      }
+    }
+
+    function getEye(player){
+      return { x: player.pos.x, y: player.pos.y + eyeH, z: player.pos.z };
+    }
+
+    function playerAABB(player){
+      return {
+        minX: player.pos.x - halfW,
+        maxX: player.pos.x + halfW,
+        minY: player.pos.y,
+        maxY: player.pos.y + height,
+        minZ: player.pos.z - halfD,
+        maxZ: player.pos.z + halfD
+      };
+    }
+
+    return { halfW, halfD, height, eyeH, moveAndCollide, getEye, playerAABB };
+  })();
+
+  // =========================================================
+  // Raycast Module (3D DDA through voxel grid)
+  // =========================================================
+  const Raycast = (() => {
+    function cast(origin, dir, maxDist){
+      // DDA setup
+      let x = Math.floor(origin.x);
+      let y = Math.floor(origin.y);
+      let z = Math.floor(origin.z);
+
+      const stepX = dir.x > 0 ? 1 : -1;
+      const stepY = dir.y > 0 ? 1 : -1;
+      const stepZ = dir.z > 0 ? 1 : -1;
+
+      const tDeltaX = dir.x !== 0 ? Math.abs(1 / dir.x) : 1e9;
+      const tDeltaY = dir.y !== 0 ? Math.abs(1 / dir.y) : 1e9;
+      const tDeltaZ = dir.z !== 0 ? Math.abs(1 / dir.z) : 1e9;
+
+      const nextBoundaryX = dir.x > 0 ? (x + 1) : x;
+      const nextBoundaryY = dir.y > 0 ? (y + 1) : y;
+      const nextBoundaryZ = dir.z > 0 ? (z + 1) : z;
+
+      let tMaxX = dir.x !== 0 ? (nextBoundaryX - origin.x) / dir.x : 1e9;
+      let tMaxY = dir.y !== 0 ? (nextBoundaryY - origin.y) / dir.y : 1e9;
+      let tMaxZ = dir.z !== 0 ? (nextBoundaryZ - origin.z) / dir.z : 1e9;
+
+      // Normalize tMax to positive
+      if (tMaxX < 0) tMaxX = 0;
+      if (tMaxY < 0) tMaxY = 0;
+      if (tMaxZ < 0) tMaxZ = 0;
+
+      let t = 0;
+      let hitNormal = { x:0,y:0,z:0 };
+
+      const maxSteps = 256; // safe cap
+      for (let i=0;i<maxSteps;i++){
+        if (t > maxDist) break;
+
+        if (World.inBounds(x,y,z) && World.isSolid(x,y,z)) {
+          return {
+            hit: true,
+            x,y,z,
+            nx: hitNormal.x, ny: hitNormal.y, nz: hitNormal.z,
+            t
+          };
+        }
+
+        // Advance to next voxel boundary
+        if (tMaxX < tMaxY) {
+          if (tMaxX < tMaxZ) {
+            x += stepX; t = tMaxX; tMaxX += tDeltaX;
+            hitNormal.x = -stepX; hitNormal.y = 0; hitNormal.z = 0;
+          } else {
+            z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ;
+            hitNormal.x = 0; hitNormal.y = 0; hitNormal.z = -stepZ;
+          }
+        } else {
+          if (tMaxY < tMaxZ) {
+            y += stepY; t = tMaxY; tMaxY += tDeltaY;
+            hitNormal.x = 0; hitNormal.y = -stepY; hitNormal.z = 0;
+          } else {
+            z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ;
+            hitNormal.x = 0; hitNormal.y = 0; hitNormal.z = -stepZ;
+          }
+        }
+
+        // If completely out of bounds and moving further away, still allow break on distance
+      }
+
+      return { hit:false };
+    }
+
+    return { cast };
+  })();
+
+  // =========================================================
+  // Renderer Module (WebGL + per-chunk mesh)
+  // =========================================================
+  const Renderer = (() => {
+    const canvas = document.getElementById('gl');
+    const gl = canvas.getContext('webgl', { antialias:false, alpha:false, depth:true, premultipliedAlpha:false });
+
+    if (!gl) {
+      alert('WebGL 初始化失败：请使用支持 WebGL 的浏览器。');
+      throw new Error('WebGL not available');
+    }
+
+    const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    function resize(){
+      const w = Math.floor(innerWidth * DPR);
+      const h = Math.floor(innerHeight * DPR);
+      canvas.width = w; canvas.height = h;
+      gl.viewport(0,0,w,h);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Shaders
+    const vsSrc = `
+      attribute vec3 aPos;
+      attribute vec3 aCol;
+      uniform mat4 uVP;
+      varying vec3 vCol;
+      void main(){
+        vCol = aCol;
+        gl_Position = uVP * vec4(aPos, 1.0);
+      }
+    `;
+    const fsSrc = `
+      precision mediump float;
+      varying vec3 vCol;
+      void main(){
+        gl_FragColor = vec4(vCol, 1.0);
+      }
+    `;
+
+    function compile(type, src){
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(s);
+        gl.deleteShader(s);
+        throw new Error('Shader compile failed: ' + log);
+      }
+      return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error('Program link failed: ' + gl.getProgramInfoLog(prog));
+    }
+    gl.useProgram(prog);
+
+    const locPos = gl.getAttribLocation(prog, 'aPos');
+    const locCol = gl.getAttribLocation(prog, 'aCol');
+    const locVP  = gl.getUniformLocation(prog, 'uVP');
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.clearColor(0.04, 0.06, 0.10, 1.0);
+
+    // Block colors (RGB 0..1), multiplied by per-face shade
+    const baseColor = {
+      0: [0,0,0],
+      1: [0.30, 0.70, 0.28], // grass
+      2: [0.55, 0.40, 0.22], // dirt
+      3: [0.55, 0.55, 0.60], // stone
+      4: [0.60, 0.45, 0.25], // wood
+    };
+    const faceShade = {
+      px: 0.78, nx: 0.72,
+      pz: 0.80, nz: 0.76,
+      py: 1.00, ny: 0.55
+    };
+
+    // Faces definition: each face is 4 corners, two triangles CCW outward
+    const Faces = [
+      { key:'px', nx: 1, ny:0, nz:0, v:[
+        [1,0,0],[1,1,0],[1,1,1],[1,0,1]
+      ]},
+      { key:'nx', nx:-1, ny:0, nz:0, v:[
+        [0,0,0],[0,0,1],[0,1,1],[0,1,0]
+      ]},
+      { key:'pz', nx: 0, ny:0, nz: 1, v:[
+        [0,0,1],[1,0,1],[1,1,1],[0,1,1]
+      ]},
+      { key:'nz', nx: 0, ny:0, nz:-1, v:[
+        [0,0,0],[0,1,0],[1,1,0],[1,0,0]
+      ]},
+      { key:'py', nx: 0, ny: 1, nz:0, v:[
+        [0,1,0],[0,1,1],[1,1,1],[1,1,0]
+      ]},
+      { key:'ny', nx: 0, ny:-1, nz:0, v:[
+        [0,0,0],[1,0,0],[1,0,1],[0,0,1]
+      ]},
+    ];
+
+    // Chunk system
+    const CH = 16; // chunk size (16^3)
+    const CX = Math.ceil(World.W / CH); // 2
+    const CY = Math.ceil(World.H / CH); // 1
+    const CZ = Math.ceil(World.D / CH); // 2
+
+    function chunkIndex(cx,cy,cz){ return cx + CX*(cz + CZ*cy); }
+    function chunkOf(x,y,z){
+      return { cx: (x/CH)|0, cy:(y/CH)|0, cz:(z/CH)|0 };
+    }
+
+    const chunks = [];
+    for (let cy=0; cy<CY; cy++){
+      for (let cz=0; cz<CZ; cz++){
+        for (let cx=0; cx<CX; cx++){
+          chunks.push({
+            cx,cy,cz,
+            dirty:true,
+            vbo: gl.createBuffer(),
+            count: 0
+          });
+        }
+      }
+    }
+
+    function markDirtyAt(x,y,z){
+      const c = chunkOf(x,y,z);
+      const ci = chunkIndex(c.cx,c.cy,c.cz);
+      if (chunks[ci]) chunks[ci].dirty = true;
+
+      // If at chunk boundary, neighbor chunk mesh may change due to face visibility.
+      // Mark adjacent chunk(s) when block sits on boundary.
+      if (x % CH === 0 && x > 0) chunks[chunkIndex(c.cx-1,c.cy,c.cz)].dirty = true;
+      if (x % CH === CH-1 && x < World.W-1) chunks[chunkIndex(c.cx+1,c.cy,c.cz)].dirty = true;
+      if (z % CH === 0 && z > 0) chunks[chunkIndex(c.cx,c.cy,c.cz-1)].dirty = true;
+      if (z % CH === CH-1 && z < World.D-1) chunks[chunkIndex(c.cx,c.cy,c.cz+1)].dirty = true;
+      // Y is only one chunk layer here; still safe if expanded later
+    }
+
+    function rebuildChunk(ch){
+      // Build interleaved vertex buffer: [x,y,z,r,g,b] floats
+      const verts = [];
+
+      const x0 = ch.cx * CH;
+      const y0 = ch.cy * CH;
+      const z0 = ch.cz * CH;
+      const x1 = Math.min(World.W, x0 + CH);
+      const y1 = Math.min(World.H, y0 + CH);
+      const z1 = Math.min(World.D, z0 + CH);
+
+      for (let y=y0; y<y1; y++){
+        for (let z=z0; z<z1; z++){
+          for (let x=x0; x<x1; x++){
+            const bt = World.get(x,y,z);
+            if (bt === World.AIR) continue;
+
+            const c = baseColor[bt] || [0.7,0.7,0.7];
+
+            for (let fi=0; fi<Faces.length; fi++){
+              const f = Faces[fi];
+              const nx = f.nx, ny = f.ny, nz = f.nz;
+              const nxX = x + nx;
+              const nyY = y + ny;
+              const nzZ = z + nz;
+              // neighbor solid => face hidden
+              if (World.isSolid(nxX, nyY, nzZ)) continue;
+
+              const shade = faceShade[f.key] || 0.8;
+              const r = c[0] * shade;
+              const g = c[1] * shade;
+              const b = c[2] * shade;
+
+              const v = f.v;
+              // two triangles: 0-1-2, 0-2-3
+              pushV(verts, x+v[0][0], y+v[0][1], z+v[0][2], r,g,b);
+              pushV(verts, x+v[1][0], y+v[1][1], z+v[1][2], r,g,b);
+              pushV(verts, x+v[2][0], y+v[2][1], z+v[2][2], r,g,b);
+
+              pushV(verts, x+v[0][0], y+v[0][1], z+v[0][2], r,g,b);
+              pushV(verts, x+v[2][0], y+v[2][1], z+v[2][2], r,g,b);
+              pushV(verts, x+v[3][0], y+v[3][1], z+v[3][2], r,g,b);
+            }
+          }
+        }
+      }
+
+      const arr = new Float32Array(verts);
+      gl.bindBuffer(gl.ARRAY_BUFFER, ch.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      ch.count = arr.length / 6;
+      ch.dirty = false;
+    }
+
+    function pushV(a, x,y,z, r,g,b){
+      a.push(x,y,z, r,g,b);
+    }
+
+    function ensureMeshes(){
+      for (let i=0; i<chunks.length; i++){
+        if (chunks[i].dirty) rebuildChunk(chunks[i]);
+      }
+    }
+
+    // Camera matrices
+    const mProj = Math3.m4();
+    const mView = Math3.m4();
+    const mVP   = Math3.m4();
+
+    function render(camera){
+      ensureMeshes();
+
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      const aspect = canvas.width / canvas.height;
+      Math3.m4perspective(mProj, camera.fov, aspect, 0.05, 120.0);
+
+      Math3.m4lookAt(mView, camera.eye, camera.center, camera.up);
+      Math3.m4mul(mVP, mProj, mView);
+
+      gl.useProgram(prog);
+      gl.uniformMatrix4fv(locVP, false, mVP);
+
+      gl.enableVertexAttribArray(locPos);
+      gl.enableVertexAttribArray(locCol);
+
+    const viewDist = 92;          // 视距（单位=方块），可调 70~120
+const viewDist2 = viewDist * viewDist;
+
+for (let i=0; i<chunks.length; i++){
+  const ch = chunks[i];
+  if (ch.count <= 0) continue;
+
+  // chunk center (XZ distance cull)
+  const cx = ch.cx * CH + CH * 0.5;
+  const cz = ch.cz * CH + CH * 0.5;
+  const dx = cx - camera.eye.x;
+  const dz = cz - camera.eye.z;
+  if (dx*dx + dz*dz > viewDist2) continue;
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, ch.vbo);
+  gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(locCol, 3, gl.FLOAT, false, 24, 12);
+  gl.drawArrays(gl.TRIANGLES, 0, ch.count);
+}
+
+    }
+
+    return { canvas, gl, DPR, resize, markDirtyAt, render };
+  })();
+
+  // =========================================================
+  // UI Module
+  // =========================================================
+  const UI = (() => {
+    const topLeft = document.getElementById('topLeft');
+    const topRight = document.getElementById('topRight');
+    const hotbar = document.getElementById('hotbar');
+    const hint = document.getElementById('hint');
+
+    let showDebug = false;
+    function setDebug(v){ showDebug = !!v; }
+
+    const blockNames = {
+      1: '草方块',
+      2: '泥土',
+      3: '石头',
+      4: '木头'
+    };
+
+    const blockMiniColor = {
+      1: 'rgb(85,185,75)',
+      2: 'rgb(145,105,60)',
+      3: 'rgb(150,150,165)',
+      4: 'rgb(155,115,70)'
+    };
+
+    function buildHotbar(selected){
+      hotbar.innerHTML = '';
+      const types = [World.GRASS, World.DIRT, World.STONE, World.WOOD];
+      for (let i=0;i<types.length;i++){
+        const t = types[i];
+        const slot = document.createElement('div');
+        slot.className = 'slot' + (t === selected ? ' sel' : '');
+        const mini = document.createElement('div');
+        mini.className = 'mini';
+        mini.style.background = blockMiniColor[t];
+        slot.appendChild(mini);
+        hotbar.appendChild(slot);
+      }
+    }
+
+    function setHint(html, on){
+      hint.innerHTML = html;
+      if (on) hint.classList.add('show');
+      else hint.classList.remove('show');
+    }
+
+    function update(state){
+      // left panel: basic
+      const selName = blockNames[state.selectedBlock] || '未知';
+      topLeft.innerHTML =
+        `<div><b>VoxelCraft MVP</b></div>
+         <div>方块：<b>${selName}</b>（1-4 或 滚轮）</div>
+         <div>左键破坏 / 右键放置 / 空格跳跃</div>
+         <div>R 重新生成世界；\` 调试开关</div>`;
+
+      // right panel: fps + lock status
+      topRight.innerHTML =
+        `<div>FPS: <b>${state.fps.toFixed(0)}</b></div>
+         <div>Pointer Lock: <b>${state.locked ? 'ON' : 'OFF'}</b></div>
+         <div style="opacity:0.85">坐标: ${state.posStr}</div>` +
+         (showDebug ? `<div style="opacity:0.85">Chunks: ${state.chunkInfo}</div>` : ``);
+
+      buildHotbar(state.selectedBlock);
+    }
+
+    return { update, setHint, setDebug };
+  })();
+
+  // =========================================================
+  // Main Game State + Loop
+  // =========================================================
+  const Game = (() => {
+    const player = {
+      pos: { x: 16, y: 10, z: 16 },
+      vel: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      grounded: false,
+      gravity: 22.0,
+      moveSpeed: 6.0,
+      jumpVel: 8.2,
+      breakCd: 0,
+      placeCd: 0,
+      selected: World.GRASS
+    };
+
+    const camera = {
+      fov: Math.PI / 3,
+      eye: { x:0,y:0,z:0 },
+      center: { x:0,y:0,z:0 },
+      up: { x:0,y:1,z:0 }
+    };
+
+    const state = {
+      running: true,
+      locked: false,
+      showDebug: false,
+      fps: 60,
+      fpsAcc: 0, fpsCount: 0, fpsTimer: 0,
+      lastT: performance.now(),
+      dt: 0
+    };
+
+    // One-time world init
+    function init(){
+      World.generate(1337);
+      placePlayerOnGround();
+      rebuildHint();
+    }
+
+    function placePlayerOnGround(){
+      // Find a reasonable spawn: near center, above ground
+      let sx = 16, sz = 16;
+      // find highest solid at (sx,sz)
+      let topY = 1;
+      for (let y=World.H-1; y>=0; y--){
+        if (World.get(sx,y,sz) !== World.AIR) { topY = y; break; }
+      }
+      player.pos.x = sx + 0.5;
+      player.pos.z = sz + 0.5;
+      player.pos.y = Math.min(World.H-1, topY + 2);
+      player.vel.x = player.vel.y = player.vel.z = 0;
+      player.grounded = false;
+    }
+
+    function rebuildHint(){
+      if (!state.locked) {
+        UI.setHint(`<b>Click to capture mouse</b><small>点击画面启用鼠标锁定（Pointer Lock），Esc 退出</small>`, true);
+      } else {
+        UI.setHint(``, false);
+      }
+    }
+
+    function onLockChange(locked){
+      state.locked = locked;
+      rebuildHint();
+    }
+
+    // Setup input
+    Input.setup(Renderer.canvas, onLockChange);
+
+    // Prevent RMB default menu
+    document.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // Debug toggle, regenerate
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Backquote') {
+        state.showDebug = !state.showDebug;
+        UI.setDebug(state.showDebug);
+      }
+      if (e.code === 'KeyR') {
+        // regenerate
+        const newSeed = ((World.seed + 977) ^ (Date.now()|0)) | 0;
+        World.generate(newSeed);
+        // mark all chunks dirty by touching a boundary cell
+        // simplest: rebuild by setting dirty on all chunk meshes (internal)
+        // We can force rebuild by setting + re-meshing via block edits:
+        // Instead, call markDirtyAt on multiple points:
+        for (let x=0;x<World.W;x+=15){
+          for (let z=0;z<World.D;z+=15){
+            Renderer.markDirtyAt(x, 0, z);
+          }
+        }
+        placePlayerOnGround();
+      }
+    });
+
+    // Block selection via number keys / wheel
+    function updateSelection(){
+      if (Input.key('Digit1')) player.selected = World.GRASS;
+      if (Input.key('Digit2')) player.selected = World.DIRT;
+      if (Input.key('Digit3')) player.selected = World.STONE;
+      if (Input.key('Digit4')) player.selected = World.WOOD;
+
+      const w = Input.mouse.wheel;
+      if (w !== 0) {
+        const types = [World.GRASS, World.DIRT, World.STONE, World.WOOD];
+        const idx = types.indexOf(player.selected);
+        const dir = (w > 0) ? 1 : -1;
+        const nidx = (idx + dir + types.length) % types.length;
+        player.selected = types[nidx];
+      }
+    }
+
+    function updateLook(dt){
+      if (!state.locked) return;
+      const sens = 0.0022; // radians per pixel
+      player.yaw   -= Input.mouse.dx * sens;
+      player.pitch -= Input.mouse.dy * sens;
+      player.pitch = Math3.clamp(player.pitch, -1.45, 1.45);
+    }
+
+    function forwardDir(out){
+      // world forward (right-handed): +Z forward when yaw=0
+      const cp = Math.cos(player.pitch), sp = Math.sin(player.pitch);
+      const cy = Math.cos(player.yaw),   sy = Math.sin(player.yaw);
+      out.x = cp * sy;
+      out.y = sp;
+      out.z = cp * cy;
+      return out;
+    }
+
+    function updateMove(dt){
+      const axis = Input.axis2D();
+      let f = axis.forward;
+      let r = axis.right;
+
+      // normalize move input
+      const mLen = Math.hypot(f, r) || 1;
+      f /= mLen; r /= mLen;
+
+      const cy = Math.cos(player.yaw);
+      const sy = Math.sin(player.yaw);
+
+      // forward on XZ plane (ignore pitch)
+      const fx = sy, fz = cy;
+      const rx = cy, rz = -sy;
+
+      const accel = 36.0;
+      const targetVX = (fx * f + rx * r) * player.moveSpeed;
+      const targetVZ = (fz * f + rz * r) * player.moveSpeed;
+
+      // Smooth toward target velocity (ground vs air slightly different)
+      const drag = player.grounded ? 16.0 : 4.0;
+      player.vel.x = Math3.lerp(player.vel.x, targetVX, 1 - Math.exp(-drag * dt));
+      player.vel.z = Math3.lerp(player.vel.z, targetVZ, 1 - Math.exp(-drag * dt));
+
+      // Jump
+      if (Input.key('Space') && player.grounded) {
+        player.vel.y = player.jumpVel;
+        AudioSfx.jump();
+        player.grounded = false;
+      }
+
+      // Move + collide
+      Physics.moveAndCollide(player, dt);
+
+      // Keep player within world horizontal bounds (soft clamp)
+      player.pos.x = Math3.clamp(player.pos.x, 0.5, World.W - 0.5);
+      player.pos.z = Math3.clamp(player.pos.z, 0.5, World.D - 0.5);
+      player.pos.y = Math3.clamp(player.pos.y, 0.0, World.H - 1.0);
+    }
+
+    function updateCooldowns(dt){
+      player.breakCd = Math.max(0, player.breakCd - dt);
+      player.placeCd = Math.max(0, player.placeCd - dt);
+    }
+
+    // Block interaction with raycast
+    const tmpDir = { x:0,y:0,z:0 };
+    function interact(dt){
+      if (!state.locked) return;
+
+      const eye = Physics.getEye(player);
+      forwardDir(tmpDir);
+      // normalize
+      const len = Math.hypot(tmpDir.x,tmpDir.y,tmpDir.z) || 1;
+      tmpDir.x/=len; tmpDir.y/=len; tmpDir.z/=len;
+
+      const hit = Raycast.cast(eye, tmpDir, 8.0);
+
+      // Destroy (LMB)
+      if (Input.mouse.lmb && player.breakCd <= 0) {
+        player.breakCd = 0.18;
+        if (hit.hit) {
+          // avoid deleting boundary outside world
+          if (World.set(hit.x, hit.y, hit.z, World.AIR)) {
+            Renderer.markDirtyAt(hit.x, hit.y, hit.z);
+            AudioSfx.breakBlock();
+          }
+        }
+      }
+
+      // Place (RMB)
+      if (Input.mouse.rmb && player.placeCd <= 0) {
+        player.placeCd = 0.12;
+        if (hit.hit) {
+          const px = hit.x + hit.nx;
+          const py = hit.y + hit.ny;
+          const pz = hit.z + hit.nz;
+          if (World.inBounds(px,py,pz) && !World.isSolid(px,py,pz)) {
+            // prevent placing into player AABB
+            const aabb = Physics.playerAABB(player);
+            const bMinX = px, bMaxX = px+1;
+            const bMinY = py, bMaxY = py+1;
+            const bMinZ = pz, bMaxZ = pz+1;
+            const overlap =
+              aabb.minX < bMaxX && aabb.maxX > bMinX &&
+              aabb.minY < bMaxY && aabb.maxY > bMinY &&
+              aabb.minZ < bMaxZ && aabb.maxZ > bMinZ;
+            if (!overlap) {
+              World.set(px,py,pz, player.selected);
+              Renderer.markDirtyAt(px,py,pz);
+              AudioSfx.placeBlock();
+            }
+          }
+        }
+      }
+    }
+
+    function updateCamera(){
+      const eye = Physics.getEye(player);
+      camera.eye.x = eye.x; camera.eye.y = eye.y; camera.eye.z = eye.z;
+
+      forwardDir(tmpDir);
+      camera.center.x = eye.x + tmpDir.x;
+      camera.center.y = eye.y + tmpDir.y;
+      camera.center.z = eye.z + tmpDir.z;
+      camera.up.x = 0; camera.up.y = 1; camera.up.z = 0;
+    }
+
+    function updateHUD(){
+      const posStr = `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(1)}, ${player.pos.z.toFixed(1)}`;
+      UI.update({
+        selectedBlock: player.selected,
+        fps: state.fps,
+        locked: state.locked,
+        posStr,
+        chunkInfo: `${Math.ceil(World.W/16)}x${Math.ceil(World.H/16)}x${Math.ceil(World.D/16)}`
+      });
+    }
+
+    function tick(now){
+      const dt = Math.min(0.05, (now - state.lastT) / 1000);
+      state.lastT = now;
+      state.dt = dt;
+
+      // FPS estimation (0.5s window)
+      state.fpsTimer += dt;
+      state.fpsAcc += dt;
+      state.fpsCount += 1;
+      if (state.fpsTimer >= 0.5) {
+        state.fps = state.fpsCount / state.fpsAcc;
+        state.fpsTimer = 0;
+        state.fpsAcc = 0;
+        state.fpsCount = 0;
+      }
+
+      updateSelection();
+      updateLook(dt);
+      updateCooldowns(dt);
+      updateMove(dt);
+      interact(dt);
+      updateCamera();
+
+      Renderer.render(camera);
+      updateHUD();
+
+      Input.resetDeltas();
+      requestAnimationFrame(tick);
+    }
+
+    return { init, tick };
+  })();
+
+  // Boot
+  Game.init();
+  requestAnimationFrame(Game.tick);
+
+})();
+</script>
+</body>
+</html>
