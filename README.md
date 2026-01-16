@@ -11,10 +11,9 @@ A single-file, no-dependency **Minecraft-like** voxel sandbox MVP that runs dire
 ---
 
 ## Demo / 在线试玩（可选）
-- GitHub Pages: `https://<your-username>.github.io/<repo-name>/`
+- GitHub Pages: `[https://<your-username>.github.io/<repo-name>/](https://tbbhz0832.github.io/html-minecraft-3D/)`
 
-> After enabling GitHub Pages (Settings → Pages), paste your URL here.  
-> 开启 GitHub Pages（Settings → Pages）后，把链接填到这里。
+
 
 ---
 
